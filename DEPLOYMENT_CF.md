@@ -1,5 +1,7 @@
 # Deployment auf SAP BTP Cloud Foundry
 
+> Kurzanleitung für den Standardmodus (`oauth_proxy`): [README-BTP-CF.md](README-BTP-CF.md)
+
 Der Server läuft auf CF per Streamable HTTP (`--transport http`). Es gibt drei Betriebsarten
 (`MCP_AUTH_MODE`). In allen ruft der Server Datasphere **als der angemeldete User** auf, ohne
 gemeinsamen technischen User:
