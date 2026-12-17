@@ -8651,8 +8651,13 @@ async def _run_http(host: str, port: int, path: str, auth_token: Optional[str],
         stateless=not stateful,
     )
 
-    async def handle_mcp(scope, receive, send):
-        await session_manager.handle_request(scope, receive, send)
+    class _MCPApp:
+        """Raw ASGI app: a Route (not Mount) avoids the 307 redirect /mcp -> /mcp/,
+        which behind a TLS-terminating router (Cloud Foundry) points at http://."""
+        async def __call__(self, scope, receive, send):
+            await session_manager.handle_request(scope, receive, send)
+
+    handle_mcp = _MCPApp()
 
     class BearerAuthMiddleware(BaseHTTPMiddleware):
         def __init__(self, app, token: str):
@@ -8663,7 +8668,7 @@ async def _run_http(host: str, port: int, path: str, auth_token: Optional[str],
             if request.url.path.startswith("/health"):
                 return await call_next(request)
             header = request.headers.get("authorization", "")
-            if not header.startswith("Bearer ") or header[7:] != self._token:
+            if not header.startswith("Bearer ") or not secrets.compare_digest(header[7:], self._token):
                 return JSONResponse({"error": "unauthorized"}, status_code=401)
             return await call_next(request)
 
@@ -8681,7 +8686,8 @@ async def _run_http(host: str, port: int, path: str, auth_token: Optional[str],
     app = Starlette(
         routes=[
             Route("/health", endpoint=health),
-            Mount(path, app=handle_mcp),
+            Route(path.rstrip('/') or '/', endpoint=handle_mcp),
+            Route(path.rstrip('/') + '/', endpoint=handle_mcp),
         ],
         middleware=middleware,
         lifespan=lifespan,
@@ -8709,7 +8715,9 @@ async def main():
         help="Transport to use (default: stdio; env: MCP_TRANSPORT)",
     )
     parser.add_argument("--host", default=os.getenv("MCP_HTTP_HOST", "127.0.0.1"))
-    parser.add_argument("--port", type=int, default=int(os.getenv("MCP_HTTP_PORT", "8080")))
+    # Cloud Foundry injects the listen port as $PORT; MCP_HTTP_PORT wins if both are set.
+    parser.add_argument("--port", type=int,
+                        default=int(os.getenv("MCP_HTTP_PORT") or os.getenv("PORT") or "8080"))
     parser.add_argument("--path", default=os.getenv("MCP_HTTP_PATH", "/mcp"))
     parser.add_argument(
         "--auth-token",
@@ -8761,6 +8769,12 @@ async def main():
     try:
         if args.transport == "http":
             logger.info(f"Starting Streamable HTTP transport on {args.host}:{args.port}{args.path}")
+            if not args.auth_token and os.getenv("VCAP_APPLICATION"):
+                # Cloud Foundry exposes the app on a public route: fail closed.
+                raise RuntimeError(
+                    "Refusing to start on Cloud Foundry without MCP_HTTP_AUTH_TOKEN. "
+                    "Pass it via manifest.yml (--var mcp_token=...) or `cf set-env`."
+                )
             if not args.auth_token and args.host not in ("127.0.0.1", "localhost", "::1"):
                 logger.warning(
                     "⚠️  HTTP transport bound to non-loopback %s without --auth-token. "

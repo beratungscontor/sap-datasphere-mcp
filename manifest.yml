@@ -1,0 +1,21 @@
+---
+# Deploy to SAP BTP Cloud Foundry:
+#   cf push --var mcp_token="$(openssl rand -hex 32)"
+# Datasphere credentials are NOT stored here. Set them once with
+# `cf set-env` (or a user-provided service) -- see DEPLOYMENT_CF.md.
+applications:
+  - name: sap-datasphere-mcp
+    memory: 512M
+    disk_quota: 1G
+    instances: 1
+    buildpacks:
+      - python_buildpack
+    # Procfile provides the start command (binds 0.0.0.0:$PORT)
+    health-check-type: http
+    health-check-http-endpoint: /health
+    env:
+      MCP_TRANSPORT: http
+      MCP_HTTP_AUTH_TOKEN: ((mcp_token))
+      USE_MOCK_DATA: "false"
+      LOG_LEVEL: INFO
+      DATASPHERE_PII_POLICY: pii_policy.yaml
