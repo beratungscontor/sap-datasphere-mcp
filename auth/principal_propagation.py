@@ -455,10 +455,12 @@ class PassthroughTokenProvider:
 class XsuaaAuthMiddleware:
     """Pure-ASGI bearer-token check that publishes the user to the request context.
 
-    ``/health`` and ``/.well-known/*`` stay open (health check, OAuth discovery).
+    ``/health``, ``/.well-known/*`` and the OAuth endpoints stay open.
     """
 
-    OPEN_PREFIXES = ("/health", "/.well-known/")
+    OPEN_PREFIXES = ("/health", "/.well-known/",
+                     # OAuth proxy mode: login endpoints must be reachable without a token
+                     "/authorize", "/token", "/register", "/revoke", "/oauth/callback")
 
     def __init__(self, app, validator: XsuaaJwtValidator):
         self.app = app
@@ -467,7 +469,7 @@ class XsuaaAuthMiddleware:
     async def _reject(self, scope, send, status: int, message: str):
         headers = dict(scope.get("headers") or [])
         host = headers.get(b"host", b"").decode()
-        proto = headers.get(b"x-forwarded-proto", b"https").decode()
+        proto = headers.get(b"x-forwarded-proto", scope.get("scheme", "https").encode()).decode()
         challenge = 'Bearer error="invalid_token"' if status == 401 else "Bearer"
         if host:
             challenge += (f', resource_metadata="{proto}://{host}'

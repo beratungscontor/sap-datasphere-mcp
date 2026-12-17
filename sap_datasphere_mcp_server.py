@@ -8624,7 +8624,8 @@ async def _run_stdio():
 
 
 async def _run_http(host: str, port: int, path: str, auth_token: Optional[str],
-                    stateful: bool = False, jwt_validator=None):
+                    stateful: bool = False, jwt_validator=None,
+                    extra_routes=None):
     """Run server over Streamable HTTP (MCP 2025-03-26 transport).
 
     Defaults to stateless JSON responses: this server exposes no sampling,
@@ -8711,6 +8712,7 @@ async def _run_http(host: str, port: int, path: str, auth_token: Optional[str],
     app = Starlette(
         routes=[
             Route("/health", endpoint=health),
+            *(extra_routes or []),
             *([Route("/.well-known/oauth-protected-resource",
                      endpoint=protected_resource_metadata)] if _authorization_server() else []),
             Route(path.rstrip('/') or '/', endpoint=handle_mcp),
@@ -8758,13 +8760,15 @@ async def main():
     )
     parser.add_argument(
         "--auth-mode",
-        choices=["technical_user", "principal_propagation", "token_passthrough"],
+        choices=["technical_user", "principal_propagation", "token_passthrough", "oauth_proxy"],
         default=os.getenv("MCP_AUTH_MODE", "technical_user"),
         help="technical_user: one shared Datasphere OAuth client (default). "
              "principal_propagation: call Datasphere as the logged-in user via "
              "XSUAA + Destination service. token_passthrough: the MCP client logs "
              "in at Datasphere (OAuth client 'Interactive Usage') and sends its "
-             "token as Bearer. Both: HTTP transport only (env: MCP_AUTH_MODE).",
+             "token as Bearer. oauth_proxy: the server holds one fixed Datasphere "
+             "OAuth client (Interactive Usage) and every user logs in first. "
+             "All but technical_user: HTTP transport only (env: MCP_AUTH_MODE).",
     )
     # argparse would normally consume argv even when used as a library; be safe under stdio.
     try:
@@ -8774,6 +8778,7 @@ async def main():
 
     jwt_validator = None
     propagation_provider = None
+    oauth_routes = []
     if args.auth_mode == "token_passthrough":
         if args.transport != "http":
             raise RuntimeError("token_passthrough needs --transport http "
@@ -8793,6 +8798,50 @@ async def main():
         )
         await datasphere_connector.initialize()
         logger.info("✅ Token passthrough enabled (clients send their Datasphere token)")
+    elif args.auth_mode == "oauth_proxy":
+        if args.transport != "http":
+            raise RuntimeError("oauth_proxy needs --transport http.")
+        if DATASPHERE_CONFIG["use_mock_data"]:
+            raise RuntimeError("oauth_proxy requires USE_MOCK_DATA=false.")
+        oc = DATASPHERE_CONFIG["oauth_config"]
+        authorize_url = os.getenv("DATASPHERE_AUTHORIZATION_URL")
+        missing = [n for n, v in (("DATASPHERE_CLIENT_ID", oc["client_id"]),
+                                  ("DATASPHERE_CLIENT_SECRET", oc["client_secret"]),
+                                  ("DATASPHERE_TOKEN_URL", oc["token_url"]),
+                                  ("DATASPHERE_AUTHORIZATION_URL", authorize_url)) if not v]
+        if missing:
+            raise RuntimeError("oauth_proxy needs " + ", ".join(missing) + ".")
+        public_url = os.getenv("MCP_PUBLIC_URL")
+        if not public_url:
+            try:
+                uris = json.loads(os.getenv("VCAP_APPLICATION", "{}")).get("application_uris") or []
+            except ValueError:
+                uris = []
+            public_url = f"https://{uris[0]}" if uris else None
+        if not public_url:
+            raise RuntimeError("oauth_proxy needs MCP_PUBLIC_URL (the https URL of this app).")
+        from auth.oauth_proxy import (DEFAULT_ALLOWED_REDIRECTS, DatasphereOAuthProvider,
+                                      OAuthProxyValidator, build_oauth_routes)
+        from auth.principal_propagation import PassthroughTokenProvider
+        extra = [u.strip() for u in os.getenv("MCP_ALLOWED_REDIRECT_URIS", "").split(",") if u.strip()]
+        oauth_provider = DatasphereOAuthProvider(
+            client_id=oc["client_id"], client_secret=oc["client_secret"],
+            authorize_url=authorize_url, token_url=oc["token_url"], public_url=public_url,
+            allowed_redirects=extra or DEFAULT_ALLOWED_REDIRECTS)
+        jwt_validator = OAuthProxyValidator(oauth_provider)
+        oauth_routes = build_oauth_routes(oauth_provider, args.path)
+        propagation_provider = PassthroughTokenProvider()
+        datasphere_connector = DatasphereAuthConnector(
+            DatasphereConfig(
+                base_url=DATASPHERE_CONFIG["base_url"],
+                client_id="", client_secret="", token_url="",
+                tenant_id=DATASPHERE_CONFIG["tenant_id"],
+            ),
+            oauth_handler=propagation_provider,
+        )
+        await datasphere_connector.initialize()
+        logger.info("✅ OAuth proxy enabled. Register this redirect URI at the Datasphere "
+                    "OAuth client: %s/oauth/callback", public_url.rstrip("/"))
     elif args.auth_mode == "principal_propagation":
         if args.transport != "http":
             raise RuntimeError("principal_propagation needs --transport http "
@@ -8853,14 +8902,14 @@ async def main():
     try:
         if args.transport == "http":
             logger.info(f"Starting Streamable HTTP transport on {args.host}:{args.port}{args.path}")
-            if args.auth_mode in ("principal_propagation", "token_passthrough"):
+            if args.auth_mode != "technical_user":
                 args.auth_token = None  # per-user JWT validation replaces the shared token
             elif not args.auth_token and os.getenv("VCAP_APPLICATION"):
                 # Cloud Foundry exposes the app on a public route: fail closed.
                 raise RuntimeError(
                     "Refusing to start on Cloud Foundry without authentication. Use "
-                    "MCP_AUTH_MODE=principal_propagation or token_passthrough, "
-                    "or set MCP_HTTP_AUTH_TOKEN."
+                    "MCP_AUTH_MODE=oauth_proxy, principal_propagation or "
+                    "token_passthrough, or set MCP_HTTP_AUTH_TOKEN."
                 )
             if (not args.auth_token and jwt_validator is None
                     and args.host not in ("127.0.0.1", "localhost", "::1")):
@@ -8870,7 +8919,7 @@ async def main():
                     args.host,
                 )
             await _run_http(args.host, args.port, args.path, args.auth_token, args.stateful,
-                            jwt_validator=jwt_validator)
+                            jwt_validator=jwt_validator, extra_routes=oauth_routes)
         else:
             await _run_stdio()
     finally:

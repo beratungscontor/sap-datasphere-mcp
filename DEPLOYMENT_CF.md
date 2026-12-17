@@ -1,17 +1,94 @@
 # Deployment auf SAP BTP Cloud Foundry
 
-Der Server läuft auf CF per Streamable HTTP (`--transport http`). Es gibt zwei Betriebsarten, in
-beiden ruft der Server Datasphere **als der angemeldete User** auf, ohne technischen User:
+Der Server läuft auf CF per Streamable HTTP (`--transport http`). Es gibt drei Betriebsarten
+(`MCP_AUTH_MODE`). In allen ruft der Server Datasphere **als der angemeldete User** auf, ohne
+gemeinsamen technischen User:
 
-| | A: `token_passthrough` (einfach) | B: `principal_propagation` (Enterprise-SSO) |
-|---|---|---|
-| Manifest | `manifest.yml` | `manifest-principal-propagation.yml` |
-| Datasphere-OAuth-Client | *Interactive Usage* (Authorization Code) | *API Access* + *SAML2.0 Bearer* |
-| Zusätzlich nötig | nichts | XSUAA, Destination-Service, IAS-Gruppe `sac`, SAML-Trust |
-| Login des Users | Der MCP-Client meldet sich selbst bei Datasphere an | Über XSUAA, IAS und Ihren Identity Provider |
-| Server-Secret | keins | keins (liegt in der Destination) |
+| | A: `oauth_proxy` (Standard) | B: `token_passthrough` | C: `principal_propagation` |
+|---|---|---|---|
+| Manifest | `manifest.yml` | `manifest-token-passthrough.yml` | `manifest-principal-propagation.yml` |
+| Datasphere-Client | fest in der App, *Interactive Usage* | liegt beim MCP-Client, *Interactive Usage* | in der Destination, *API Access* + *SAML2.0 Bearer* |
+| Client-ID/Secret in CF | **ja** (`cf set-env`) | nein | nein |
+| Login des Users | zuerst am Server, dann Datasphere-Login im Browser | am MCP-Client | XSUAA, IAS, Identity Provider |
+| Zusätzlich nötig | nichts | nichts | XSUAA, Destination, IAS-Gruppe `sac`, SAML-Trust |
+| Token-Speicher im Server | ja (im Speicher) | nein | nein |
 
-## A: Token-Durchreichung (einfach)
+## A: OAuth-Proxy (Standard)
+
+```
+MCP-Client ──(1) Login──► MCP-Server (CF) ──(2) Browser-Login, fester Client──► Datasphere
+MCP-Client ──(3) Bearer <MCP-Token>──► MCP-Server ──(4) Datasphere-Token des Users──► Datasphere API
+```
+
+1. Der MCP-Client findet die OAuth-Endpunkte des Servers (`/.well-known/...`), registriert sich
+   selbst (`/register`) und schickt den User zu `/authorize`.
+2. Der Server leitet den Browser des Users zum Login bei Datasphere weiter. Er nutzt dabei seinen
+   **festen OAuth-Client** (Client-ID und Secret aus den CF-Umgebungsvariablen).
+3. Nach dem Login kommt Datasphere auf `/oauth/callback` zurück. Der Server tauscht den Code gegen
+   die **Tokens des Users**, hält sie im Speicher und gibt dem MCP-Client ein eigenes Token.
+4. Bei jedem Aufruf setzt der Server das passende Datasphere-Token des Users ein und erneuert
+   es bei Bedarf mit dem Refresh-Token. Der MCP-Client braucht keine Datasphere-Zugangsdaten.
+
+Ohne Login lehnt der Server jede Anfrage ab (401 mit Verweis auf die Anmeldung).
+
+### Einrichtung in Datasphere
+
+1. System → Administration → App Integration → OAuth Clients → *Add a New OAuth Client*:
+   Purpose **Interactive Usage**, **Redirect URI = `https://<app-route>/oauth/callback`**.
+   Die App-Route kennen Sie nach `cf push --no-start` (`cf app sap-datasphere-mcp`).
+2. Client-ID, Secret, *Authorization URL* und *Token URL* des Clients kopieren.
+3. Die User brauchen in Datasphere die Rolle mit **Consumption API User** und eine
+   Consumer-Rolle (sonst 403 bei Datenabfragen).
+
+### Deploy aus SAP Business Application Studio
+
+```bash
+cf login -a <API-Endpoint> --sso
+
+cf push --no-start \
+  --var dsp_host=<tenant>.eu20.hcs.cloud.sap --var dsp_tenant_id=<tenant-id> \
+  --var dsp_authorization_url=<Authorization URL> --var dsp_token_url=<Token URL>
+
+# Secret nicht ins Manifest, sondern direkt setzen
+cf set-env sap-datasphere-mcp DATASPHERE_CLIENT_ID     <client-id>
+cf set-env sap-datasphere-mcp DATASPHERE_CLIENT_SECRET <client-secret>
+
+cf start sap-datasphere-mcp
+cf logs sap-datasphere-mcp --recent
+curl https://<app-route>/health
+```
+
+Der Log nennt beim Start die Redirect-URI, die im Datasphere-Client stehen muss
+(`OAuth proxy enabled. Register this redirect URI ...`). Besser als `cf set-env` ist ein
+User-Provided Service oder der Credential Store der BTP. Der Python-Buildpack nimmt die Version aus
+`.python-version` (3.13). Kennt Ihre Landscape 3.13 noch nicht (`cf buildpacks`), setzen Sie `3.12`.
+
+### Verbinden
+
+Im MCP-Client die URL `https://<app-route>/mcp` eintragen (Custom Connector in claude.ai, MCP
+Inspector). Es sind **keine** Client-ID und kein Secret im Client nötig. Beim ersten Verbinden
+öffnet sich der Datasphere-Login. Danach läuft alles mit den Rechten dieses Users.
+
+### Sicherheit und Grenzen von A
+
+- **Redirect-URIs der MCP-Clients:** Clients dürfen sich nur mit `localhost`, `127.0.0.1`,
+  `claude.ai` und `claude.com` registrieren. Eigene Liste: `MCP_ALLOWED_REDIRECT_URIS`
+  (kommagetrennt, `:*` = beliebiger Port). Ohne diese Beschränkung könnte jeder einen Client
+  registrieren und Codes von Usern abgreifen, die sich darüber anmelden.
+- **Speicher:** Sessions und Tokens liegen nur im Arbeitsspeicher. Nach Neustart oder bei mehreren
+  Instanzen müssen sich die User neu anmelden. Deshalb `instances: 1`. Für mehr Instanzen
+  braucht es einen gemeinsamen Speicher (z. B. Redis), das ist nicht gebaut.
+- **Ein gemeinsamer Client:** Das Secret liegt in der App. Wer es kennt, kann sich als diese
+  Anwendung ausgeben, aber nicht ohne User-Login an Daten kommen.
+- Der Ergebnis-Cache ist pro Session getrennt, kein User sieht Ergebnisse eines anderen.
+- Nicht gegen einen echten Datasphere-Tenant getestet. Offen ist insbesondere, ob Datasphere für
+  *Interactive Usage* die Redirect-URI Ihrer App zulässt und wie lange dessen Refresh-Token gilt.
+- Consent-Zustand (`auth/consent_manager.py`) ist weiterhin prozessweit.
+- Lokaler Betrieb (stdio) nutzt weiter den technischen User (`.env`).
+
+---
+
+## B: Token-Durchreichung
 
 ```
 MCP-Client ──(1) OAuth-Login──► Datasphere  (Client "Interactive Usage")
@@ -41,7 +118,7 @@ ausgestellt ist. Für den dauerhaften Betrieb ist Variante B sauberer.
 
 ```bash
 cf login -a <API-Endpoint> --sso
-cf push --var dsp_host=<tenant>.eu20.hcs.cloud.sap --var dsp_tenant_id=<tenant-id>
+cf push -f manifest-token-passthrough.yml --var dsp_host=<tenant>.eu20.hcs.cloud.sap --var dsp_tenant_id=<tenant-id>
 cf logs sap-datasphere-mcp --recent
 curl https://<app-route>/health
 ```
@@ -73,7 +150,7 @@ den Host der Datasphere-Authentifizierung. Dann veröffentlicht der Server
 `/.well-known/oauth-protected-resource` (RFC 9728) für die Erkennung. Datasphere bietet keine
 Dynamic Client Registration, der Client braucht Client-ID und Secret.
 
-### Grenzen von A
+### Grenzen von B
 
 - Nicht gegen einen echten Datasphere-Tenant getestet. Offen ist, ob Datasphere für *Interactive
   Usage* die Redirect-URI Ihres MCP-Clients zulässt.
@@ -83,7 +160,7 @@ Dynamic Client Registration, der Client braucht Client-ID und Secret.
 
 ---
 
-## B: Principal Propagation (Enterprise-SSO)
+## C: Principal Propagation (Enterprise-SSO)
 
 Grundlage ist der SAP-Blog
 [MCP server for SAP Datasphere: access data as the logged-in user with principal propagation](https://community.sap.com/t5/artificial-intelligence-blogs-posts/mcp-server-for-sap-datasphere-access-data-as-the-logged-in-user-with/ba-p/14515568).

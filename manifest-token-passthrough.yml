@@ -1,0 +1,29 @@
+---
+# Simple variant: token passthrough (no XSUAA, Destination service, IAS or SAML trust).
+#   cf push -f manifest-token-passthrough.yml --var dsp_host=<tenant>.eu20.hcs.cloud.sap --var dsp_tenant_id=<tenant-id>
+#
+# The MCP client logs in at Datasphere itself (OAuth client of type "Interactive Usage",
+# authorization code) and sends its token as Bearer. The app stores no secret and
+# forwards the token, so every call runs with that user's Datasphere permissions.
+# For the enterprise SSO variant see manifest-principal-propagation.yml.
+applications:
+  - name: sap-datasphere-mcp
+    memory: 512M
+    disk_quota: 1G
+    instances: 1
+    buildpacks:
+      - python_buildpack
+    # Procfile provides the start command (binds 0.0.0.0:$PORT)
+    health-check-type: http
+    health-check-http-endpoint: /health
+    env:
+      MCP_TRANSPORT: http
+      MCP_AUTH_MODE: token_passthrough
+      # Optional: authorization server shown to MCP clients (RFC 9728 discovery),
+      # e.g. https://<tenant>.authentication.eu20.hana.ondemand.com
+      # MCP_AUTHORIZATION_SERVER: ...
+      USE_MOCK_DATA: "false"
+      DATASPHERE_BASE_URL: https://((dsp_host))
+      DATASPHERE_TENANT_ID: ((dsp_tenant_id))
+      LOG_LEVEL: INFO
+      DATASPHERE_PII_POLICY: pii_policy.yaml

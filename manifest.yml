@@ -1,15 +1,25 @@
 ---
-# Simple variant: token passthrough (no XSUAA, Destination service, IAS or SAML trust).
-#   cf push --var dsp_host=<tenant>.eu20.hcs.cloud.sap --var dsp_tenant_id=<tenant-id>
+# Default: OAuth proxy. The app holds ONE fixed Datasphere OAuth client (client id + secret,
+# purpose "Interactive Usage"); every user logs in first (browser login at Datasphere) and
+# then works with their own Datasphere permissions.
 #
-# The MCP client logs in at Datasphere itself (OAuth client of type "Interactive Usage",
-# authorization code) and sends its token as Bearer. The app stores no secret and
-# forwards the token, so every call runs with that user's Datasphere permissions.
-# For the enterprise SSO variant see manifest-principal-propagation.yml.
+#   cf push --no-start \
+#     --var dsp_host=<tenant>.eu20.hcs.cloud.sap --var dsp_tenant_id=<tenant-id> \
+#     --var dsp_authorization_url=<Authorization URL of the OAuth client> \
+#     --var dsp_token_url=<Token URL of the OAuth client>
+#   cf set-env sap-datasphere-mcp DATASPHERE_CLIENT_ID     <client-id>
+#   cf set-env sap-datasphere-mcp DATASPHERE_CLIENT_SECRET <client-secret>
+#   cf start sap-datasphere-mcp
+#
+# The secret is deliberately NOT in this file. Register
+# https://<app-route>/oauth/callback as redirect URI at the Datasphere OAuth client.
+# See DEPLOYMENT_CF.md. Other modes: manifest-token-passthrough.yml,
+# manifest-principal-propagation.yml.
 applications:
   - name: sap-datasphere-mcp
     memory: 512M
     disk_quota: 1G
+    # Login sessions are kept in memory: keep one instance (restart = users log in again).
     instances: 1
     buildpacks:
       - python_buildpack
@@ -18,12 +28,13 @@ applications:
     health-check-http-endpoint: /health
     env:
       MCP_TRANSPORT: http
-      MCP_AUTH_MODE: token_passthrough
-      # Optional: authorization server shown to MCP clients (RFC 9728 discovery),
-      # e.g. https://<tenant>.authentication.eu20.hana.ondemand.com
-      # MCP_AUTHORIZATION_SERVER: ...
+      MCP_AUTH_MODE: oauth_proxy
+      # The app's own https URL is taken from the CF route; set it only for a custom domain:
+      # MCP_PUBLIC_URL: https://mcp.example.com
       USE_MOCK_DATA: "false"
       DATASPHERE_BASE_URL: https://((dsp_host))
       DATASPHERE_TENANT_ID: ((dsp_tenant_id))
+      DATASPHERE_AUTHORIZATION_URL: ((dsp_authorization_url))
+      DATASPHERE_TOKEN_URL: ((dsp_token_url))
       LOG_LEVEL: INFO
       DATASPHERE_PII_POLICY: pii_policy.yaml
