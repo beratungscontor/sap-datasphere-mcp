@@ -35,8 +35,8 @@ Ohne Login lehnt der Server jede Anfrage ab (401 mit Verweis auf die Anmeldung).
 
 1. System → Administration → App Integration → OAuth Clients → *Add a New OAuth Client*:
    Purpose **Interactive Usage**, **Redirect URI = `https://<app-route>/oauth/callback`**.
-   Die App-Route legen Sie selbst fest (`app_route` im Manifest, siehe unten). Sie kennen die
-   Redirect-URI also schon vor dem Push.
+   Die App-Route steht fest in `manifest.yml` (`MCP_PUBLIC_URL`). Sie kennen die Redirect-URI
+   also schon vor dem Push.
 2. Client-ID, Secret, *Authorization URL* und *Token URL* des Clients kopieren.
 3. Die User brauchen in Datasphere die Rolle mit **Consumption API User** und eine
    Consumer-Rolle (sonst 403 bei Datenabfragen).
@@ -45,28 +45,27 @@ Ohne Login lehnt der Server jede Anfrage ab (401 mit Verweis auf die Anmeldung).
 
 ```bash
 cf login -a <API-Endpoint> --sso
-cf domains                      # freie Domain wählen, z. B. cfapps.eu10.hana.ondemand.com
 
+# In manifest.yml vorher Appname und MCP_PUBLIC_URL anpassen (siehe unten)
 cf push --no-start \
-  --var app_route=<eindeutiger-name>.<domain> \
   --var dsp_host=<tenant>.eu20.hcs.cloud.sap --var dsp_tenant_id=<tenant-id> \
   --var dsp_authorization_url=<Authorization URL> --var dsp_token_url=<Token URL>
 
 # Secret nicht ins Manifest, sondern direkt setzen
-cf set-env sap-datasphere-mcp DATASPHERE_CLIENT_ID     <client-id>
-cf set-env sap-datasphere-mcp DATASPHERE_CLIENT_SECRET <client-secret>
+cf set-env sap-datasphere-mcp-0232 DATASPHERE_CLIENT_ID     <client-id>
+cf set-env sap-datasphere-mcp-0232 DATASPHERE_CLIENT_SECRET <client-secret>
 
-cf start sap-datasphere-mcp
-cf logs sap-datasphere-mcp --recent
+cf start sap-datasphere-mcp-0232
+cf logs sap-datasphere-mcp-0232 --recent
 curl https://<app-route>/health
 ```
 
-`app_route` ist der öffentliche Hostname der App, z. B.
-`mcp-datasphere-acme.cfapps.eu10.hana.ondemand.com`. Der Host-Teil muss in der Domain eindeutig
-sein, sonst lehnt CF den Push ab. Aus `app_route` setzt das Manifest die Route der App und
-`MCP_PUBLIC_URL`. Eine eigene Domain tragen Sie genauso ein. Statt vieler `--var` können Sie eine
-Datei `vars.yml` anlegen und mit `cf push --vars-file vars.yml` übergeben (nicht einchecken, wenn
-dort Zugangsdaten stehen; das Secret gehört nicht hinein).
+`MCP_PUBLIC_URL` in `manifest.yml` ist die öffentliche URL der App, z. B.
+`"https://sap-datasphere-mcp-0232.cfapps.eu10-004.hana.ondemand.com"`. Sie muss zur Route der App
+passen: Ohne `routes:` vergibt CF die Route `<Appname>.<Domain>` (`cf domains` zeigt die Domain).
+Appname und Host-Teil der URL also gleich halten. Der Host muss in der Domain eindeutig sein, sonst
+lehnt CF den Push ab. Statt vieler `--var` können Sie eine Datei `vars.yml` anlegen und mit
+`cf push --vars-file vars.yml` übergeben (das Secret gehört nicht hinein).
 
 Der Log nennt beim Start die Redirect-URI, die im Datasphere-Client stehen muss
 (`OAuth proxy enabled. Register this redirect URI ...`). Besser als `cf set-env` ist ein
