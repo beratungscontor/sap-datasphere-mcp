@@ -4,6 +4,7 @@
 # then works with their own Datasphere permissions.
 #
 #   cf push --no-start \
+#     --var app_route=<unique-name>.<shared-domain> \
 #     --var dsp_host=<tenant>.eu20.hcs.cloud.sap --var dsp_tenant_id=<tenant-id> \
 #     --var dsp_authorization_url=<Authorization URL of the OAuth client> \
 #     --var dsp_token_url=<Token URL of the OAuth client>
@@ -11,8 +12,10 @@
 #   cf set-env sap-datasphere-mcp DATASPHERE_CLIENT_SECRET <client-secret>
 #   cf start sap-datasphere-mcp
 #
-# The secret is deliberately NOT in this file. Register
-# https://<app-route>/oauth/callback as redirect URI at the Datasphere OAuth client.
+# app_route is the app's public host name, e.g. mcp-datasphere-acme.cfapps.eu10.hana.ondemand.com
+# (domain: see `cf domains`; the host part must be unique in that domain). It is known before
+# the push, so register https://<app_route>/oauth/callback as redirect URI at the Datasphere
+# OAuth client first. The secret is deliberately NOT in this file.
 # See DEPLOYMENT_CF.md. Other modes: manifest-token-passthrough.yml,
 # manifest-principal-propagation.yml.
 applications:
@@ -24,13 +27,14 @@ applications:
     buildpacks:
       - python_buildpack
     # Procfile provides the start command (binds 0.0.0.0:$PORT)
+    routes:
+      - route: ((app_route))
     health-check-type: http
     health-check-http-endpoint: /health
     env:
       MCP_TRANSPORT: http
       MCP_AUTH_MODE: oauth_proxy
-      # The app's own https URL is taken from the CF route; set it only for a custom domain:
-      # MCP_PUBLIC_URL: https://mcp.example.com
+      MCP_PUBLIC_URL: https://((app_route))
       USE_MOCK_DATA: "false"
       DATASPHERE_BASE_URL: https://((dsp_host))
       DATASPHERE_TENANT_ID: ((dsp_tenant_id))
