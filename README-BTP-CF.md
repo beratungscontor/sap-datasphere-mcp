@@ -209,6 +209,7 @@ weil Python Logs auf stderr schreibt. Es ist kein Fehler.
 | Datasphere zeigt Fehler zur `redirect_uri` | Redirect-URI im OAuth-Client stimmt nicht exakt mit `MCP_PUBLIC_URL/oauth/callback` überein | Schritt 3 korrigieren |
 | Datenabfragen liefern 403 | Recht *Consumption API User* fehlt | Datasphere-Rolle ergänzen |
 | Nach App-Neustart verlangt der Client wieder Login | Sessions liegen nur im Speicher | Normal. Neu anmelden |
+| `Client ID '...' not found` beim Verbinden (JSON im Browser-Tab) | Der Client nutzt eine Client-ID aus einer Registrierung, die der Server nicht mehr kennt (Registrierung vor dem Update oder anderes Datasphere-Secret) | Verbindung im MCP-Client löschen und neu anlegen. Danach überleben Registrierungen Neustarts |
 | Kein Login-Fenster sichtbar | Single Sign-On: Sie sind beim Identity Provider (z. B. Entra ID) schon angemeldet | Normal. Der Server hat den User trotzdem authentifiziert (Log prüfen) |
 
 ## Sicherheit und Grenzen
@@ -216,7 +217,7 @@ weil Python Logs auf stderr schreibt. Es ist kein Fehler.
 - **Secret:** Das Client-Secret liegt als Umgebungsvariable in der App. Wer es kennt, kann sich als
   diese Anwendung ausgeben, kommt aber ohne User-Login nicht an Daten. Besser als `cf set-env` ist ein
   User-Provided Service oder der Credential Store der BTP.
-- **Speicher:** Tokens und Sessions liegen nur im Arbeitsspeicher. Deshalb steht im Manifest
+- **Speicher:** Tokens und Sessions liegen nur im Arbeitsspeicher. Die Registrierungen der MCP-Clients nicht: Sie stecken signiert in der Client-ID und überleben Neustarts, solange das Datasphere-Client-Secret gleich bleibt. Deshalb steht im Manifest
   `instances: 1`. Mehrere Instanzen bräuchten einen gemeinsamen Speicher (z. B. Redis), der nicht gebaut ist.
 - **Redirect-URIs:** Nur die freigegebenen Clients können sich registrieren (Schritt 8). Ohne diese
   Beschränkung könnte jeder einen Client anlegen und Login-Codes von Usern abgreifen.

@@ -22,7 +22,10 @@ State is held in memory: restarting or scaling to several instances logs users o
 """
 
 import asyncio
+import base64
 import hashlib
+import hmac
+import json
 import logging
 import secrets
 import time
@@ -46,8 +49,9 @@ ACCESS_TOKEN_TTL_S = 3600
 CODE_TTL_S = 300
 PENDING_TTL_S = 600
 REFRESH_MARGIN_S = 60
-MAX_CLIENTS = 1000
 MAX_SESSIONS = 1000
+MAX_REDIRECT_URIS = 5
+MAX_CLIENT_NAME = 100
 
 # Redirect URIs an MCP client may register. Without a restriction anyone could register a
 # client and receive authorization codes of users who log in through it.
@@ -121,7 +125,12 @@ class DatasphereOAuthProvider:
         self.public_url = public_url.rstrip("/")
         self.callback_url = self.public_url + "/oauth/callback"
         self._allowed = tuple(allowed_redirects)
-        self._clients: Dict[str, OAuthClientInformationFull] = {}
+        # Client registrations are stateless: the client id carries the registration and a
+        # signature, so they survive restarts (clients cache their id and do not re-register).
+        # The key is derived from the fixed Datasphere client secret; rotating that secret
+        # invalidates all registrations, which is the right behaviour.
+        self._reg_key = hmac.new(client_secret.encode(), b"mcp-client-registration-v1",
+                                 hashlib.sha256).digest()
         self._pending: Dict[str, Tuple[str, AuthorizationParams, float]] = {}
         self._codes: Dict[str, Tuple[AuthorizationCode, Dict[str, Any]]] = {}
         self._sessions: Dict[str, _Session] = {}
@@ -181,12 +190,48 @@ class DatasphereOAuthProvider:
 
     # -- OAuthAuthorizationServerProvider -----------------------------------
 
+    # -- stateless client registration --------------------------------------
+
+    @staticmethod
+    def _b64(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+    @staticmethod
+    def _unb64(text: str) -> bytes:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+    def _sign(self, payload: str) -> str:
+        return self._b64(hmac.new(self._reg_key, payload.encode(), hashlib.sha256).digest()[:16])
+
+    def _derived_secret(self, client_id: str) -> str:
+        return hmac.new(self._reg_key, b"secret:" + client_id.encode(),
+                        hashlib.sha256).hexdigest()
+
     async def get_client(self, client_id: str):
-        return self._clients.get(client_id)
+        try:
+            payload, signature = client_id.rsplit(".", 1)
+            if not hmac.compare_digest(self._sign(payload), signature):
+                return None
+            reg = json.loads(self._unb64(payload))
+            uris = list(reg["r"])
+            method = reg.get("m") or "client_secret_post"
+        except Exception:
+            return None
+        # A policy tightened after registration must also apply to existing registrations.
+        if not uris or not all(redirect_uri_allowed(u, self._allowed) for u in uris):
+            return None
+        return OAuthClientInformationFull(
+            client_id=client_id,
+            client_secret=None if method == "none" else self._derived_secret(client_id),
+            redirect_uris=uris, client_name=reg.get("n"),
+            token_endpoint_auth_method=method,
+            grant_types=["authorization_code", "refresh_token"],
+            response_types=["code"])
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         uris = [str(u) for u in (client_info.redirect_uris or [])]
-        if not uris or not all(redirect_uri_allowed(u, self._allowed) for u in uris):
+        if (not uris or len(uris) > MAX_REDIRECT_URIS
+                or not all(redirect_uri_allowed(u, self._allowed) for u in uris)):
             logger.warning(
                 "Client registration rejected: redirect_uris %s not allowed. To permit this "
                 "client, add its callback URL to MCP_ALLOWED_REDIRECT_URIS (comma-separated).",
@@ -194,9 +239,16 @@ class DatasphereOAuthProvider:
             raise RegistrationError(
                 error="invalid_redirect_uri",
                 error_description="redirect_uri not allowed (see MCP_ALLOWED_REDIRECT_URIS)")
-        if len(self._clients) >= MAX_CLIENTS:
-            self._clients.pop(next(iter(self._clients)))
-        self._clients[client_info.client_id] = client_info
+        method = client_info.token_endpoint_auth_method or "client_secret_post"
+        reg = {"r": uris, "m": method}
+        if client_info.client_name:
+            reg["n"] = client_info.client_name[:MAX_CLIENT_NAME]
+        payload = self._b64(json.dumps(reg, separators=(",", ":")).encode())
+        # The SDK returns this very object to the client: replace its random id/secret with
+        # the signed, self-describing id and the secret derived from it.
+        client_info.client_id = f"{payload}.{self._sign(payload)}"
+        client_info.client_secret = (None if method == "none"
+                                     else self._derived_secret(client_info.client_id))
 
     async def authorize(self, client: OAuthClientInformationFull,
                         params: AuthorizationParams) -> str:
