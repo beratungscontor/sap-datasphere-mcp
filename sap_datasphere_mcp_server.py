@@ -8827,7 +8827,7 @@ async def main():
         oauth_provider = DatasphereOAuthProvider(
             client_id=oc["client_id"], client_secret=oc["client_secret"],
             authorize_url=authorize_url, token_url=oc["token_url"], public_url=public_url,
-            allowed_redirects=extra or DEFAULT_ALLOWED_REDIRECTS)
+            allowed_redirects=(*DEFAULT_ALLOWED_REDIRECTS, *extra))
         jwt_validator = OAuthProxyValidator(oauth_provider)
         oauth_routes = build_oauth_routes(oauth_provider, args.path)
         propagation_provider = PassthroughTokenProvider()

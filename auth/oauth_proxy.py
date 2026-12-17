@@ -187,6 +187,10 @@ class DatasphereOAuthProvider:
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         uris = [str(u) for u in (client_info.redirect_uris or [])]
         if not uris or not all(redirect_uri_allowed(u, self._allowed) for u in uris):
+            logger.warning(
+                "Client registration rejected: redirect_uris %s not allowed. To permit this "
+                "client, add its callback URL to MCP_ALLOWED_REDIRECT_URIS (comma-separated).",
+                uris)
             raise RegistrationError(
                 error="invalid_redirect_uri",
                 error_description="redirect_uri not allowed (see MCP_ALLOWED_REDIRECT_URIS)")

@@ -81,8 +81,9 @@ Inspector). Es sind **keine** Client-ID und kein Secret im Client nötig. Beim e
 ### Sicherheit und Grenzen von A
 
 - **Redirect-URIs der MCP-Clients:** Clients dürfen sich nur mit `localhost`, `127.0.0.1`,
-  `claude.ai` und `claude.com` registrieren. Eigene Liste: `MCP_ALLOWED_REDIRECT_URIS`
-  (kommagetrennt, `:*` = beliebiger Port). Ohne diese Beschränkung könnte jeder einen Client
+  `claude.ai` und `claude.com` registrieren. Weitere Callback-URLs ergänzen Sie mit
+  `MCP_ALLOWED_REDIRECT_URIS` (kommagetrennt, `:*` = beliebiger Port, z. B.
+  `https://vscode.dev/redirect`). Abgelehnte Registrierungen stehen im Log. Ohne diese Beschränkung könnte jeder einen Client
   registrieren und Codes von Usern abgreifen, die sich darüber anmelden.
 - **Speicher:** Sessions und Tokens liegen nur im Arbeitsspeicher. Nach Neustart oder bei mehreren
   Instanzen müssen sich die User neu anmelden. Deshalb `instances: 1`. Für mehr Instanzen
