@@ -1,11 +1,11 @@
 ---
-# Deploy to SAP BTP Cloud Foundry (also from SAP Business Application Studio):
+# Simple variant: token passthrough (no XSUAA, Destination service, IAS or SAML trust).
 #   cf push --var dsp_host=<tenant>.eu20.hcs.cloud.sap --var dsp_tenant_id=<tenant-id>
 #
-# Prerequisites (see DEPLOYMENT_CF.md): the two service instances below exist and the
-# destination "Datasphere_Token_Exchange_MCP" is configured in the subaccount.
-# No Datasphere secret is stored in this app: the OAuth client lives in the
-# destination, and every call runs with the identity of the logged-in user.
+# The MCP client logs in at Datasphere itself (OAuth client of type "Interactive Usage",
+# authorization code) and sends its token as Bearer. The app stores no secret and
+# forwards the token, so every call runs with that user's Datasphere permissions.
+# For the enterprise SSO variant see manifest-principal-propagation.yml.
 applications:
   - name: sap-datasphere-mcp
     memory: 512M
@@ -16,13 +16,12 @@ applications:
     # Procfile provides the start command (binds 0.0.0.0:$PORT)
     health-check-type: http
     health-check-http-endpoint: /health
-    services:
-      - xsuaa-instance-mcp
-      - destination-instance-mcp
     env:
       MCP_TRANSPORT: http
-      MCP_AUTH_MODE: principal_propagation
-      MCP_DESTINATION_NAME: Datasphere_Token_Exchange_MCP
+      MCP_AUTH_MODE: token_passthrough
+      # Optional: authorization server shown to MCP clients (RFC 9728 discovery),
+      # e.g. https://<tenant>.authentication.eu20.hana.ondemand.com
+      # MCP_AUTHORIZATION_SERVER: ...
       USE_MOCK_DATA: "false"
       DATASPHERE_BASE_URL: https://((dsp_host))
       DATASPHERE_TENANT_ID: ((dsp_tenant_id))

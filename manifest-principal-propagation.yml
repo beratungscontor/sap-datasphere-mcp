@@ -1,0 +1,30 @@
+---
+# Deploy to SAP BTP Cloud Foundry (also from SAP Business Application Studio):
+#   cf push -f manifest-principal-propagation.yml --var dsp_host=<tenant>.eu20.hcs.cloud.sap --var dsp_tenant_id=<tenant-id>
+#
+# Prerequisites (see DEPLOYMENT_CF.md): the two service instances below exist and the
+# destination "Datasphere_Token_Exchange_MCP" is configured in the subaccount.
+# No Datasphere secret is stored in this app: the OAuth client lives in the
+# destination, and every call runs with the identity of the logged-in user.
+applications:
+  - name: sap-datasphere-mcp
+    memory: 512M
+    disk_quota: 1G
+    instances: 1
+    buildpacks:
+      - python_buildpack
+    # Procfile provides the start command (binds 0.0.0.0:$PORT)
+    health-check-type: http
+    health-check-http-endpoint: /health
+    services:
+      - xsuaa-instance-mcp
+      - destination-instance-mcp
+    env:
+      MCP_TRANSPORT: http
+      MCP_AUTH_MODE: principal_propagation
+      MCP_DESTINATION_NAME: Datasphere_Token_Exchange_MCP
+      USE_MOCK_DATA: "false"
+      DATASPHERE_BASE_URL: https://((dsp_host))
+      DATASPHERE_TENANT_ID: ((dsp_tenant_id))
+      LOG_LEVEL: INFO
+      DATASPHERE_PII_POLICY: pii_policy.yaml

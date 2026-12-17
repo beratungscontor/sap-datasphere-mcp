@@ -8686,12 +8686,18 @@ async def _run_http(host: str, port: int, path: str, auth_token: Optional[str],
         return JSONResponse({"status": "ok", "transport": "streamable-http"})
 
     from starlette.routing import Route
+    def _authorization_server():
+        if jwt_validator is None:
+            return None
+        return (getattr(jwt_validator, "authorization_server", None)
+                or getattr(getattr(jwt_validator, "_creds", None), "url", None))
+
     async def protected_resource_metadata(request):
-        # RFC 9728: tells MCP clients which authorization server (XSUAA) to log in at.
+        # RFC 9728: tells MCP clients which authorization server to log in at.
         proto = request.headers.get("x-forwarded-proto", request.url.scheme)
         return JSONResponse({
             "resource": f"{proto}://{request.headers.get('host', '')}{path}",
-            "authorization_servers": [jwt_validator._creds.url],
+            "authorization_servers": [_authorization_server()],
             "bearer_methods_supported": ["header"],
         })
 
@@ -8706,7 +8712,7 @@ async def _run_http(host: str, port: int, path: str, auth_token: Optional[str],
         routes=[
             Route("/health", endpoint=health),
             *([Route("/.well-known/oauth-protected-resource",
-                     endpoint=protected_resource_metadata)] if jwt_validator else []),
+                     endpoint=protected_resource_metadata)] if _authorization_server() else []),
             Route(path.rstrip('/') or '/', endpoint=handle_mcp),
             Route(path.rstrip('/') + '/', endpoint=handle_mcp),
         ],
@@ -8752,11 +8758,13 @@ async def main():
     )
     parser.add_argument(
         "--auth-mode",
-        choices=["technical_user", "principal_propagation"],
+        choices=["technical_user", "principal_propagation", "token_passthrough"],
         default=os.getenv("MCP_AUTH_MODE", "technical_user"),
         help="technical_user: one shared Datasphere OAuth client (default). "
              "principal_propagation: call Datasphere as the logged-in user via "
-             "XSUAA + Destination service (HTTP transport only; env: MCP_AUTH_MODE).",
+             "XSUAA + Destination service. token_passthrough: the MCP client logs "
+             "in at Datasphere (OAuth client 'Interactive Usage') and sends its "
+             "token as Bearer. Both: HTTP transport only (env: MCP_AUTH_MODE).",
     )
     # argparse would normally consume argv even when used as a library; be safe under stdio.
     try:
@@ -8766,7 +8774,26 @@ async def main():
 
     jwt_validator = None
     propagation_provider = None
-    if args.auth_mode == "principal_propagation":
+    if args.auth_mode == "token_passthrough":
+        if args.transport != "http":
+            raise RuntimeError("token_passthrough needs --transport http "
+                               "(over stdio use the technical user).")
+        if DATASPHERE_CONFIG["use_mock_data"]:
+            raise RuntimeError("token_passthrough requires USE_MOCK_DATA=false.")
+        from auth.principal_propagation import PassthroughTokenProvider, PassthroughValidator
+        jwt_validator = PassthroughValidator(os.getenv("MCP_AUTHORIZATION_SERVER"))
+        propagation_provider = PassthroughTokenProvider()
+        datasphere_connector = DatasphereAuthConnector(
+            DatasphereConfig(
+                base_url=DATASPHERE_CONFIG["base_url"],
+                client_id="", client_secret="", token_url="",
+                tenant_id=DATASPHERE_CONFIG["tenant_id"],
+            ),
+            oauth_handler=propagation_provider,
+        )
+        await datasphere_connector.initialize()
+        logger.info("✅ Token passthrough enabled (clients send their Datasphere token)")
+    elif args.auth_mode == "principal_propagation":
         if args.transport != "http":
             raise RuntimeError("principal_propagation needs --transport http "
                                "(there is no logged-in user on stdio).")
@@ -8826,13 +8853,14 @@ async def main():
     try:
         if args.transport == "http":
             logger.info(f"Starting Streamable HTTP transport on {args.host}:{args.port}{args.path}")
-            if args.auth_mode == "principal_propagation":
+            if args.auth_mode in ("principal_propagation", "token_passthrough"):
                 args.auth_token = None  # per-user JWT validation replaces the shared token
             elif not args.auth_token and os.getenv("VCAP_APPLICATION"):
                 # Cloud Foundry exposes the app on a public route: fail closed.
                 raise RuntimeError(
                     "Refusing to start on Cloud Foundry without authentication. Use "
-                    "MCP_AUTH_MODE=principal_propagation (recommended) or set MCP_HTTP_AUTH_TOKEN."
+                    "MCP_AUTH_MODE=principal_propagation or token_passthrough, "
+                    "or set MCP_HTTP_AUTH_TOKEN."
                 )
             if (not args.auth_token and jwt_validator is None
                     and args.host not in ("127.0.0.1", "localhost", "::1")):

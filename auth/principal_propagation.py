@@ -58,6 +58,9 @@ class UserContext:
     user_name: str
     exp: float
     groups: Tuple[str, ...] = ()
+    # Cache namespace override. Must be derived from something an attacker cannot
+    # forge (e.g. a hash of the exact token), never from unverified claims.
+    namespace: Optional[str] = None
 
 
 _current_user: contextvars.ContextVar[Optional[UserContext]] = contextvars.ContextVar(
@@ -74,6 +77,8 @@ def current_user_namespace() -> Optional[str]:
     user = _current_user.get()
     if user is None:
         return None
+    if user.namespace:
+        return user.namespace
     return "u:" + hashlib.sha256(user.user_name.lower().encode()).hexdigest()[:16]
 
 
@@ -374,6 +379,73 @@ class PrincipalPropagationTokenProvider:
         if self._session:
             await self._session.close()
             self._session = None
+
+
+# --------------------------------------------------------------------------
+# Token passthrough (Datasphere "Interactive Usage" / authorization code)
+# --------------------------------------------------------------------------
+
+class PassthroughValidator:
+    """Accepts a Datasphere access token obtained by the MCP client itself.
+
+    The client logs in at Datasphere (OAuth authorization code, client of type
+    "Interactive Usage") and sends the resulting token as Bearer. The server
+    cannot verify its signature, so it does **not** trust it: Datasphere
+    validates the token on every call it is forwarded with. Locally we only
+    require a JWT that has not expired. The expiry check matters because tool
+    results are cached per token; an expired token must not be able to read
+    entries cached while it was still valid.
+    """
+
+    def __init__(self, authorization_server: Optional[str] = None):
+        self.authorization_server = (authorization_server or "").rstrip("/") or None
+
+    async def validate(self, token: str) -> UserContext:
+        import jwt  # PyJWT
+
+        try:
+            claims = jwt.decode(token, options={"verify_signature": False})
+        except jwt.PyJWTError as exc:
+            raise JwtValidationError("token is not a JWT") from exc
+        exp = claims.get("exp")
+        if not isinstance(exp, (int, float)):
+            raise JwtValidationError("token has no expiry")
+        if exp < time.time():
+            raise JwtValidationError("token expired")
+        user = str(claims.get("user_name") or claims.get("email")
+                   or claims.get("sub") or "unknown")
+        digest = hashlib.sha256(token.encode()).hexdigest()[:16]
+        return UserContext(jwt=token, user_name=user, exp=float(exp),
+                           namespace="t:" + digest)
+
+    async def close(self) -> None:
+        pass
+
+
+class PassthroughTokenProvider:
+    """``OAuthHandler`` stand-in that hands the client's own token to Datasphere."""
+
+    def __init__(self):
+        self._stats = {"forwarded": 0}
+
+    async def get_token(self, force_refresh: bool = False) -> OAuthToken:
+        user = current_user()
+        if user is None:
+            raise PrincipalPropagationError(
+                "No authenticated user for this request (send the Datasphere "
+                "access token as Bearer).")
+        self._stats["forwarded"] += 1
+        return OAuthToken(access_token=user.jwt, token_type="Bearer",
+                          expires_in=max(1, int(user.exp - time.time())))
+
+    def get_health_status(self) -> Dict[str, Any]:
+        return {"mode": "token_passthrough", **self._stats}
+
+    async def revoke_token(self) -> None:
+        pass
+
+    async def close(self) -> None:
+        pass
 
 
 # --------------------------------------------------------------------------
