@@ -1,0 +1,14 @@
+{
+  "xsappname": "mcp-datasphere",
+  "tenant-mode": "dedicated",
+  "description": "MCP server for SAP Datasphere (principal propagation)",
+  "oauth2-configuration": {
+    "token-validity": 3600,
+    "refresh-token-validity": 86400,
+    "redirect-uris": [
+      "http://localhost:8765/callback",
+      "http://localhost:6274/oauth/callback",
+      "https://claude.ai/api/mcp/auth_callback"
+    ]
+  }
+}

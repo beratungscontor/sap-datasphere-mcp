@@ -21,3 +21,5 @@ htmlcov
 .coverage
 bin
 package.json
+scripts
+xs-security.json

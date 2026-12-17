@@ -7,7 +7,7 @@ and reduce redundant API calls. Uses TTL-based expiration and LRU eviction.
 
 import time
 import logging
-from typing import Any, Dict, Optional, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING
 from datetime import datetime, timedelta
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -77,7 +77,8 @@ class CacheManager:
         CacheCategory.CATALOG_ASSETS: 300, # 5 minutes
     }
 
-    def __init__(self, max_size: int = 1000, enabled: bool = True, telemetry_manager: Optional["TelemetryManager"] = None):
+    def __init__(self, max_size: int = 1000, enabled: bool = True, telemetry_manager: Optional["TelemetryManager"] = None,
+                 namespace_provider: Optional[Callable[[], Optional[str]]] = None):
         """
         Initialize cache manager
 
@@ -85,7 +86,12 @@ class CacheManager:
             max_size: Maximum number of entries to cache
             enabled: Whether caching is enabled
             telemetry_manager: Optional telemetry manager for metrics logging
+            namespace_provider: Optional callable returning a per-caller namespace
+                (e.g. the current user). When it returns a value, every key is
+                prefixed with it, so entries fetched with one user's permissions
+                are never served to another user (principal propagation).
         """
+        self.namespace_provider = namespace_provider
         self.max_size = max_size
         self.enabled = enabled
         self.telemetry_manager = telemetry_manager
@@ -257,8 +263,10 @@ class CacheManager:
             logger.debug(f"Cache eviction (LRU): {evicted_key}")
 
     def _make_cache_key(self, key: str, category: CacheCategory) -> str:
-        """Create cache key with category prefix"""
-        return f"{category.value}:{key}"
+        """Create cache key with category prefix (and per-user namespace, if any)"""
+        ns = self.namespace_provider() if self.namespace_provider else None
+        prefix = f"{ns}|" if ns else ""
+        return f"{prefix}{category.value}:{key}"
 
     def get_stats(self) -> Dict[str, Any]:
         """Get cache statistics"""

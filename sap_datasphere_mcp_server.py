@@ -177,10 +177,14 @@ sql_sanitizer = SQLSanitizer(
 telemetry_manager = TelemetryManager(
     max_history=1000
 )
+# Principal propagation: results fetched with one user's permissions must never be
+# served to another user, so cache keys get a per-user namespace (no-op otherwise).
+from auth.principal_propagation import current_user_namespace
 cache_manager = CacheManager(
     max_size=1000,
     enabled=True,
-    telemetry_manager=telemetry_manager
+    telemetry_manager=telemetry_manager,
+    namespace_provider=current_user_namespace,
 )
 
 # Global variable for OAuth connector (initialized in main())
@@ -8620,7 +8624,7 @@ async def _run_stdio():
 
 
 async def _run_http(host: str, port: int, path: str, auth_token: Optional[str],
-                    stateful: bool = False):
+                    stateful: bool = False, jwt_validator=None):
     """Run server over Streamable HTTP (MCP 2025-03-26 transport).
 
     Defaults to stateless JSON responses: this server exposes no sampling,
@@ -8682,10 +8686,27 @@ async def _run_http(host: str, port: int, path: str, auth_token: Optional[str],
         return JSONResponse({"status": "ok", "transport": "streamable-http"})
 
     from starlette.routing import Route
-    middleware = [Middleware(BearerAuthMiddleware, token=auth_token)] if auth_token else []
+    async def protected_resource_metadata(request):
+        # RFC 9728: tells MCP clients which authorization server (XSUAA) to log in at.
+        proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+        return JSONResponse({
+            "resource": f"{proto}://{request.headers.get('host', '')}{path}",
+            "authorization_servers": [jwt_validator._creds.url],
+            "bearer_methods_supported": ["header"],
+        })
+
+    if jwt_validator is not None:
+        from auth.principal_propagation import XsuaaAuthMiddleware
+        middleware = [Middleware(XsuaaAuthMiddleware, validator=jwt_validator)]
+    elif auth_token:
+        middleware = [Middleware(BearerAuthMiddleware, token=auth_token)]
+    else:
+        middleware = []
     app = Starlette(
         routes=[
             Route("/health", endpoint=health),
+            *([Route("/.well-known/oauth-protected-resource",
+                     endpoint=protected_resource_metadata)] if jwt_validator else []),
             Route(path.rstrip('/') or '/', endpoint=handle_mcp),
             Route(path.rstrip('/') + '/', endpoint=handle_mcp),
         ],
@@ -8729,14 +8750,50 @@ async def main():
         action="store_true",
         help="Restore pre-2026 stateful SSE session behavior on the HTTP transport.",
     )
+    parser.add_argument(
+        "--auth-mode",
+        choices=["technical_user", "principal_propagation"],
+        default=os.getenv("MCP_AUTH_MODE", "technical_user"),
+        help="technical_user: one shared Datasphere OAuth client (default). "
+             "principal_propagation: call Datasphere as the logged-in user via "
+             "XSUAA + Destination service (HTTP transport only; env: MCP_AUTH_MODE).",
+    )
     # argparse would normally consume argv even when used as a library; be safe under stdio.
     try:
         args, _ = parser.parse_known_args()
     except SystemExit:
         args = parser.parse_args([])
 
+    jwt_validator = None
+    propagation_provider = None
+    if args.auth_mode == "principal_propagation":
+        if args.transport != "http":
+            raise RuntimeError("principal_propagation needs --transport http "
+                               "(there is no logged-in user on stdio).")
+        if DATASPHERE_CONFIG["use_mock_data"]:
+            raise RuntimeError("principal_propagation requires USE_MOCK_DATA=false.")
+        from auth.principal_propagation import (
+            DEFAULT_DESTINATION_NAME, PrincipalPropagationTokenProvider,
+            XsuaaJwtValidator, load_destination_credentials, load_xsuaa_credentials,
+        )
+        jwt_validator = XsuaaJwtValidator(load_xsuaa_credentials())
+        propagation_provider = PrincipalPropagationTokenProvider(
+            load_destination_credentials(),
+            os.getenv("MCP_DESTINATION_NAME", DEFAULT_DESTINATION_NAME),
+        )
+        datasphere_connector = DatasphereAuthConnector(
+            DatasphereConfig(
+                base_url=DATASPHERE_CONFIG["base_url"],
+                client_id="", client_secret="", token_url="",
+                tenant_id=DATASPHERE_CONFIG["tenant_id"],
+            ),
+            oauth_handler=propagation_provider,
+        )
+        await datasphere_connector.initialize()
+        logger.info("✅ Principal propagation enabled (destination: %s)",
+                    os.getenv("MCP_DESTINATION_NAME", DEFAULT_DESTINATION_NAME))
     # Initialize OAuth connector if not using mock data
-    if not DATASPHERE_CONFIG["use_mock_data"]:
+    elif not DATASPHERE_CONFIG["use_mock_data"]:
         try:
             logger.info("Initializing OAuth connection to SAP Datasphere...")
 
@@ -8769,23 +8826,31 @@ async def main():
     try:
         if args.transport == "http":
             logger.info(f"Starting Streamable HTTP transport on {args.host}:{args.port}{args.path}")
-            if not args.auth_token and os.getenv("VCAP_APPLICATION"):
+            if args.auth_mode == "principal_propagation":
+                args.auth_token = None  # per-user JWT validation replaces the shared token
+            elif not args.auth_token and os.getenv("VCAP_APPLICATION"):
                 # Cloud Foundry exposes the app on a public route: fail closed.
                 raise RuntimeError(
-                    "Refusing to start on Cloud Foundry without MCP_HTTP_AUTH_TOKEN. "
-                    "Pass it via manifest.yml (--var mcp_token=...) or `cf set-env`."
+                    "Refusing to start on Cloud Foundry without authentication. Use "
+                    "MCP_AUTH_MODE=principal_propagation (recommended) or set MCP_HTTP_AUTH_TOKEN."
                 )
-            if not args.auth_token and args.host not in ("127.0.0.1", "localhost", "::1"):
+            if (not args.auth_token and jwt_validator is None
+                    and args.host not in ("127.0.0.1", "localhost", "::1")):
                 logger.warning(
                     "⚠️  HTTP transport bound to non-loopback %s without --auth-token. "
                     "Anyone who can reach this port can invoke Datasphere tools with your OAuth creds.",
                     args.host,
                 )
-            await _run_http(args.host, args.port, args.path, args.auth_token, args.stateful)
+            await _run_http(args.host, args.port, args.path, args.auth_token, args.stateful,
+                            jwt_validator=jwt_validator)
         else:
             await _run_stdio()
     finally:
         # Cleanup OAuth connector on shutdown
+        if jwt_validator:
+            await jwt_validator.close()
+        if propagation_provider:
+            await propagation_provider.close()
         if datasphere_connector:
             logger.info("Closing OAuth connection...")
             await datasphere_connector.close()

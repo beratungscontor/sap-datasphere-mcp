@@ -6,6 +6,8 @@ aiohttp>=3.9.1
 cryptography>=41.0.7
 python-dotenv>=1.0.0
 PyYAML>=6.0
+# XSUAA JWT validation (principal propagation)
+PyJWT[crypto]>=2.8
 # Streamable HTTP transport
 starlette>=0.37.0
 uvicorn>=0.30.0
