@@ -341,19 +341,54 @@ class OAuthProxyValidator:
 
 
 def build_oauth_routes(provider: DatasphereOAuthProvider, mcp_path: str) -> List[Any]:
-    """Protocol endpoints from the MCP SDK plus the Datasphere callback."""
-    from mcp.server.auth.routes import create_auth_routes, create_protected_resource_routes
+    """Protocol endpoints from the MCP SDK plus the Datasphere callback.
+
+    The two discovery documents are served by us rather than by the SDK so that the
+    issuer is one exact string everywhere. The SDK serialises a path-less URL with a
+    trailing slash ("https://host/") while the resource document names the same server
+    as "https://host". RFC 8414 requires the issuer to match what the client used to
+    find the metadata, and strict clients stop right after fetching the metadata
+    otherwise -- they never reach /register.
+    """
+    from mcp.server.auth.routes import (build_metadata, cors_middleware,
+                                        create_auth_routes)
     from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
     from pydantic import AnyHttpUrl
+    from starlette.responses import JSONResponse
     from starlette.routing import Route
 
-    issuer = AnyHttpUrl(provider.public_url)
-    routes = create_auth_routes(
-        provider, issuer_url=issuer,
-        client_registration_options=ClientRegistrationOptions(enabled=True),
-        revocation_options=RevocationOptions(enabled=True))
-    routes += create_protected_resource_routes(
-        resource_url=AnyHttpUrl(provider.public_url + mcp_path),
-        authorization_servers=[issuer])
+    issuer_str = provider.public_url                     # no trailing slash, used everywhere
+    registration = ClientRegistrationOptions(enabled=True)
+    revocation = RevocationOptions(enabled=True)
+
+    as_metadata = build_metadata(AnyHttpUrl(issuer_str), None, registration,
+                                 revocation).model_dump(mode="json", exclude_none=True)
+    as_metadata["issuer"] = issuer_str
+    # PKCE-only public clients (no secret) are accepted by the token endpoint as well.
+    as_metadata["token_endpoint_auth_methods_supported"] = [
+        "none", "client_secret_post", "client_secret_basic"]
+    resource_metadata = {
+        "resource": issuer_str + mcp_path,
+        "authorization_servers": [issuer_str],
+        "bearer_methods_supported": ["header"],
+    }
+
+    async def as_doc(_request):
+        return JSONResponse(as_metadata)
+
+    async def resource_doc(_request):
+        return JSONResponse(resource_metadata)
+
+    cors = lambda h: cors_middleware(h, ["GET", "OPTIONS"])  # noqa: E731
+    routes: List[Any] = [
+        Route("/.well-known/oauth-authorization-server", endpoint=cors(as_doc),
+              methods=["GET", "OPTIONS"]),
+        Route("/.well-known/oauth-protected-resource" + mcp_path, endpoint=cors(resource_doc),
+              methods=["GET", "OPTIONS"]),
+    ]
+    # Registered after ours, so our discovery documents win; the rest is SDK behaviour.
+    routes += create_auth_routes(provider, issuer_url=AnyHttpUrl(issuer_str),
+                                 client_registration_options=registration,
+                                 revocation_options=revocation)
     routes.append(Route("/oauth/callback", endpoint=provider.handle_callback, methods=["GET"]))
     return routes
